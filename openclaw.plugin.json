@@ -1,0 +1,18 @@
+{
+  "id": "skill-self-optimizer",
+  "name": "Skill Self-Optimizer",
+  "version": "0.1.0",
+  "description": "Automatic skill optimization and crystallization powered by DSPy-inspired compilation. Collects interaction traces, compiles optimized overlays for existing skills, and crystallizes new skills from recurring patterns.",
+  "entry": "dist/index.js",
+  "openclaw": {
+    "hooks": [
+      "llm_input",
+      "llm_output",
+      "after_tool_call",
+      "before_prompt_build"
+    ],
+    "commands": [
+      "optimizer"
+    ]
+  }
+}

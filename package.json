@@ -1,0 +1,61 @@
+{
+  "name": "@anthropic/skill-self-optimizer",
+  "version": "0.1.0",
+  "description": "An OpenClaw plugin for automatic skill optimization and crystallization, inspired by DSPy's declarative self-improving paradigm",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "dspy",
+    "skill-optimization",
+    "self-improving",
+    "prompt-optimization",
+    "few-shot",
+    "auto-prompting"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LiPingjiang/skill-self-optimizer.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./api": "./dist/api.js"
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "tsc --noEmit",
+    "format": "prettier --check .",
+    "format:fix": "prettier --write ."
+  },
+  "dependencies": {
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "prettier": "^3.4.0",
+    "@types/node": "^22.0.0"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2025.1.0"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  }
+}
