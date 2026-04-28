@@ -22,12 +22,15 @@ import {
   detectSkillRelations,
 } from "./skill-generator.js";
 
+const PREFIX = "[skill-self-optimizer:crystallizer]";
+
 export type CrystallizerInit = {
   traceStore: TraceStore;
   candidateStore: CandidateStore;
   config: OptimizerConfig["crystallize"];
   /** Directory where new skills are written (user skill directory). */
   skillOutputDir: string;
+  logger?: { debug?: (msg: string) => void; info: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void };
 };
 
 export type CrystallizeResult = {
@@ -44,12 +47,14 @@ export class Crystallizer {
   private readonly candidateStore: CandidateStore;
   private readonly config: OptimizerConfig["crystallize"];
   private readonly skillOutputDir: string;
+  private readonly log?: CrystallizerInit["logger"];
 
   constructor(init: CrystallizerInit) {
     this.traceStore = init.traceStore;
     this.candidateStore = init.candidateStore;
     this.config = init.config;
     this.skillOutputDir = init.skillOutputDir;
+    this.log = init.logger;
   }
 
   /**
@@ -65,12 +70,16 @@ export class Crystallizer {
     invokeLlm: LlmInvokeFn,
   ): Promise<CrystallizeResult> {
     if (!this.config.enabled) {
+      this.log?.debug?.(`${PREFIX} crystallization disabled, skipping`);
       return { newCandidates: [], emergingCount: 0, analyzedCount: 0 };
     }
+
+    this.log?.info(`${PREFIX} starting crystallization run`);
 
     // Step 1: Build sessions and detect patterns.
     const sessions = await this.traceStore.buildSessions();
     const detection = detectPatterns(sessions, this.config, existingSkillNames);
+    this.log?.debug?.(`${PREFIX} pattern detection: ${detection.readyPatterns.length} ready, ${detection.emergingPatterns.length} emerging, ${detection.analyzedCount} analyzed`);
 
     // Step 2: Filter against rejection list and existing candidates.
     const rejectedFingerprints = await this.candidateStore.getRejectedFingerprints();
@@ -82,16 +91,20 @@ export class Crystallizer {
       readyPatterns.push(pattern);
     }
 
+    this.log?.debug?.(`${PREFIX} ${readyPatterns.length} ready patterns after filtering (${detection.readyPatterns.length - readyPatterns.length} filtered by rejection/existing)`);
+
     // Step 3: Check candidate limit.
     const pendingCandidates = await this.candidateStore.list("pending");
     const availableSlots = this.config.maxCandidates - pendingCandidates.length;
     const patternsToProcess = readyPatterns.slice(0, Math.max(0, availableSlots));
+    this.log?.debug?.(`${PREFIX} candidate slots: ${availableSlots} available (max=${this.config.maxCandidates}, pending=${pendingCandidates.length}), processing ${patternsToProcess.length}`);
 
     // Step 4: Generate candidates.
     const newCandidates: CrystallizationCandidate[] = [];
 
     for (const pattern of patternsToProcess) {
       try {
+        this.log?.info(`${PREFIX} generating candidate for pattern "${pattern.fingerprint}" (occurrences=${pattern.occurrenceCount})`);
         const candidate = await this.generateCandidate(
           pattern,
           [...existingSkillNames],
@@ -100,11 +113,13 @@ export class Crystallizer {
         );
         await this.candidateStore.save(candidate);
         newCandidates.push(candidate);
-      } catch {
-        // Skip failed generations gracefully; log in production.
+        this.log?.info(`${PREFIX} candidate created: "${candidate.proposedName}" (confidence=${candidate.confidence.toFixed(2)})`);
+      } catch (err) {
+        this.log?.error(`${PREFIX} failed to generate candidate for pattern "${pattern.fingerprint}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
+    this.log?.info(`${PREFIX} crystallization complete: ${newCandidates.length} new candidates, ${detection.emergingPatterns.length} emerging`);
     return {
       newCandidates,
       emergingCount: detection.emergingPatterns.length,
@@ -137,6 +152,7 @@ export class Crystallizer {
 
     await fsp.writeFile(skillPath, content, "utf8");
     await this.candidateStore.updateStatus(candidateId, "accepted");
+    this.log?.info(`${PREFIX} accepted candidate "${candidateId}" -> ${skillPath}`);
 
     return { skillPath };
   }
@@ -145,6 +161,7 @@ export class Crystallizer {
    * Reject a candidate: mark it as rejected so the pattern won't be proposed again.
    */
   async reject(candidateId: string): Promise<boolean> {
+    this.log?.info(`${PREFIX} rejected candidate "${candidateId}"`);
     return this.candidateStore.updateStatus(candidateId, "rejected");
   }
 

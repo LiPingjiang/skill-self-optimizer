@@ -17,6 +17,8 @@ import { sha256 } from "../utils/crypto.js";
 import { fileExists } from "../utils/jsonl.js";
 import { CompiledOverlaySchema } from "./overlay-schema.js";
 
+const PREFIX = "[skill-self-optimizer:overlay]";
+
 export const OVERLAY_DIR = ".compiled";
 export const OVERLAY_FILENAME = "overlay.json";
 export const ENGINE_VERSION = "0.1.0";
@@ -28,6 +30,12 @@ export type OverlayReadResult =
   | { status: "invalid"; error: string };
 
 export class OverlayManager {
+  private readonly log?: { debug?: (msg: string) => void; info: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void };
+
+  constructor(opts?: { logger?: OverlayManager["log"] }) {
+    this.log = opts?.logger;
+  }
+
   /**
    * Resolve the overlay file path for a given skill directory.
    * The skill directory is the parent of the SKILL.md file.
@@ -39,8 +47,10 @@ export class OverlayManager {
   /** Read and validate an overlay for a skill. */
   async read(skillDir: string, currentSkillContent?: string): Promise<OverlayReadResult> {
     const overlayFile = this.overlayPath(skillDir);
+    this.log?.debug?.(`${PREFIX} reading overlay: ${overlayFile}`);
 
     if (!(await fileExists(overlayFile))) {
+      this.log?.debug?.(`${PREFIX} overlay not found: ${overlayFile}`);
       return { status: "not_found" };
     }
 
@@ -50,6 +60,7 @@ export class OverlayManager {
       const result = CompiledOverlaySchema.safeParse(parsed);
 
       if (!result.success) {
+        this.log?.warn(`${PREFIX} invalid overlay schema: ${result.error.message}`);
         return { status: "invalid", error: result.error.message };
       }
 
@@ -59,6 +70,7 @@ export class OverlayManager {
       if (currentSkillContent !== undefined) {
         const currentHash = sha256(currentSkillContent);
         if (overlay.baseSkillHash !== currentHash) {
+          this.log?.info(`${PREFIX} overlay stale: base SKILL.md hash changed (${overlay.baseSkillHash.slice(0, 8)}… -> ${currentHash.slice(0, 8)}…)`);
           return {
             status: "stale",
             overlay,
@@ -67,8 +79,10 @@ export class OverlayManager {
         }
       }
 
+      this.log?.debug?.(`${PREFIX} overlay found, compiledAt=${overlay.compiledAt}, engineVersion=${overlay.engineVersion}`);
       return { status: "found", overlay };
     } catch (err) {
+      this.log?.error(`${PREFIX} error reading overlay: ${err instanceof Error ? err.message : String(err)}`);
       return {
         status: "invalid",
         error: err instanceof Error ? err.message : String(err),
@@ -82,6 +96,7 @@ export class OverlayManager {
     const dir = path.dirname(overlayFile);
     await fsp.mkdir(dir, { recursive: true });
     await fsp.writeFile(overlayFile, JSON.stringify(overlay, null, 2) + "\n", "utf8");
+    this.log?.info(`${PREFIX} wrote overlay: ${overlayFile} (traceCount=${overlay.traceCount}, avgQuality=${overlay.avgQualityScore.toFixed(2)})`);
   }
 
   /** Delete an overlay file. */
@@ -89,8 +104,10 @@ export class OverlayManager {
     const overlayFile = this.overlayPath(skillDir);
     try {
       await fsp.unlink(overlayFile);
+      this.log?.info(`${PREFIX} removed overlay: ${overlayFile}`);
       return true;
     } catch {
+      this.log?.debug?.(`${PREFIX} overlay not found for removal: ${overlayFile}`);
       return false;
     }
   }

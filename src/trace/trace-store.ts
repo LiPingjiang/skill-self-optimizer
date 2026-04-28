@@ -11,19 +11,25 @@ import type { OptimizerConfig, TraceEvent, TraceSession } from "../types.js";
 import { uuid } from "../utils/crypto.js";
 import { appendJsonl, getFileSize, pruneOldFiles, readJsonl, rotateJsonl } from "../utils/jsonl.js";
 
+const PREFIX = "[skill-self-optimizer:store]";
+
 export type TraceStoreInit = {
   /** Base directory for trace storage (e.g. ~/.openclaw/plugins/skill-self-optimizer/traces). */
   dataDir: string;
   config: OptimizerConfig["trace"];
+  logger?: { debug?: (msg: string) => void; info: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void };
 };
 
 export class TraceStore {
   private readonly dataDir: string;
   private readonly config: OptimizerConfig["trace"];
+  private readonly log: TraceStoreInit["logger"];
+  private appendCount = 0;
 
   constructor(init: TraceStoreInit) {
     this.dataDir = init.dataDir;
     this.config = init.config;
+    this.log = init.logger;
   }
 
   /** Append a single trace event. */
@@ -40,10 +46,13 @@ export class TraceStore {
     const maxBytes = this.config.maxStorageMb * 1024 * 1024;
     if (size > maxBytes / 30) {
       // Per-file budget: total budget / 30 days.
+      this.log?.info(`${PREFIX} rotating trace file (size=${(size / 1024).toFixed(1)}KB, budget=${(maxBytes / 30 / 1024).toFixed(1)}KB): ${filePath}`);
       await rotateJsonl(filePath);
     }
 
+    this.appendCount++;
     await appendJsonl(filePath, full);
+    this.log?.debug?.(`${PREFIX} appended event #${this.appendCount} kind=${event.kind} runId=${event.runId} -> ${filePath}`);
     return full;
   }
 
@@ -150,7 +159,10 @@ export class TraceStore {
 
   /** Prune trace files older than the configured retention period. */
   async prune(): Promise<number> {
-    return pruneOldFiles(this.dataDir, this.config.retentionDays);
+    this.log?.info(`${PREFIX} pruning trace files older than ${this.config.retentionDays} days`);
+    const count = await pruneOldFiles(this.dataDir, this.config.retentionDays);
+    this.log?.info(`${PREFIX} pruned ${count} trace files`);
+    return count;
   }
 
   /** Get storage statistics. */
