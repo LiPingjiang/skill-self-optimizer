@@ -21,6 +21,9 @@
   "engines": {
     "node": ">=22"
   },
+  "openclaw": {
+    "extensions": ["./dist/index.js"]
+  },
   "exports": {
     ".": "./dist/index.js",
     "./api": "./dist/api.js"

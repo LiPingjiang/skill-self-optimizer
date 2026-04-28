@@ -4,6 +4,101 @@
   "version": "0.1.0",
   "description": "Automatic skill optimization and crystallization powered by DSPy-inspired compilation. Collects interaction traces, compiles optimized overlays for existing skills, and crystallizes new skills from recurring patterns.",
   "entry": "dist/index.js",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "trace": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether trace collection is enabled",
+            "default": true
+          },
+          "maxStorageMb": {
+            "type": "number",
+            "description": "Maximum storage in MB before rotation",
+            "default": 100
+          },
+          "retentionDays": {
+            "type": "number",
+            "description": "Days to retain traces",
+            "default": 30
+          }
+        }
+      },
+      "compile": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "autoCompile": {
+            "type": "boolean",
+            "description": "Auto-compile when enough traces accumulate",
+            "default": true
+          },
+          "minTracesPerSkill": {
+            "type": "number",
+            "description": "Minimum traces required before compiling a skill",
+            "default": 5
+          },
+          "qualityThreshold": {
+            "type": "number",
+            "description": "Minimum quality score for traces to be included (0-1)",
+            "default": 0.7
+          },
+          "maxDemos": {
+            "type": "number",
+            "description": "Maximum few-shot demos per overlay",
+            "default": 3
+          },
+          "maxCompileTokens": {
+            "type": "number",
+            "description": "Maximum LLM tokens to spend per compilation",
+            "default": 50000
+          }
+        }
+      },
+      "crystallize": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether crystallization is enabled",
+            "default": true
+          },
+          "confirmationMode": {
+            "type": "string",
+            "enum": ["suggest", "auto", "manual"],
+            "description": "How candidates are surfaced",
+            "default": "suggest"
+          },
+          "minOccurrences": {
+            "type": "number",
+            "description": "Minimum pattern occurrences before crystallization",
+            "default": 3
+          },
+          "minSuccessRate": {
+            "type": "number",
+            "description": "Minimum success rate for a pattern (0-1)",
+            "default": 0.7
+          },
+          "windowDays": {
+            "type": "number",
+            "description": "Rolling window in days for pattern detection",
+            "default": 7
+          },
+          "maxCandidates": {
+            "type": "number",
+            "description": "Maximum concurrent candidates",
+            "default": 10
+          }
+        }
+      }
+    }
+  },
   "openclaw": {
     "hooks": [
       "llm_input",
