@@ -5,14 +5,20 @@
  * function that wires up:
  * - Plugin hooks for passive trace collection (llm_input, llm_output, after_tool_call)
  * - before_prompt_build hook for overlay injection
+ * - agent_end / session_end hooks for automatic compilation and crystallization
+ * - Skill detection to tag traces with the active skill name
  * - CLI commands for manual control (openclaw optimizer ...)
  * - Custom /optimizer command for chat-based status
  */
 import path from "node:path";
+import fsp from "node:fs/promises";
 import { Compiler } from "./compile/compiler.js";
 import { CandidateStore } from "./crystallize/candidate-store.js";
 import { Crystallizer } from "./crystallize/crystallizer.js";
+import { createLlmInvoker, type SubagentApi } from "./llm/invoker.js";
+import { AutoRunner } from "./orchestrate/auto-runner.js";
 import { OverlayManager } from "./overlay/overlay-manager.js";
+import { SkillDetector } from "./trace/skill-detector.js";
 import { TraceCollector } from "./trace/trace-collector.js";
 import { TraceStore } from "./trace/trace-store.js";
 import { DEFAULT_CONFIG, type OptimizerConfig } from "./types.js";
@@ -84,18 +90,63 @@ type BeforePromptBuildEvent = {
   messages: unknown[];
 };
 
+type BeforePromptBuildResult = {
+  systemPrompt?: string;
+  prependContext?: string;
+  prependSystemContext?: string;
+  appendSystemContext?: string;
+};
+
+type AgentEndEvent = {
+  messages: unknown[];
+  success: boolean;
+  error?: string;
+  durationMs?: number;
+};
+
+type SessionEndEvent = {
+  sessionId: string;
+  sessionKey?: string;
+  messageCount: number;
+  durationMs?: number;
+  reason?: string;
+  sessionFile?: string;
+};
+
 type AgentContext = {
+  runId?: string;
   agentId?: string;
   sessionKey?: string;
+  sessionId?: string;
+  workspaceDir?: string;
+  modelProviderId?: string;
+  modelId?: string;
   [key: string]: unknown;
 };
 
-// Hook handler map — only the hooks we use.
+type SessionContext = {
+  agentId?: string;
+  sessionId: string;
+  sessionKey?: string;
+};
+
+// Hook handler map — all hooks we register.
 type HookHandlerMap = {
   llm_input: (event: LlmInputEvent, ctx: AgentContext) => Promise<void> | void;
   llm_output: (event: LlmOutputEvent, ctx: AgentContext) => Promise<void> | void;
   after_tool_call: (event: AfterToolCallEvent, ctx: AgentContext) => Promise<void> | void;
-  before_prompt_build: (event: BeforePromptBuildEvent, ctx: AgentContext) => Promise<void> | void;
+  before_prompt_build: (
+    event: BeforePromptBuildEvent,
+    ctx: AgentContext,
+  ) => Promise<BeforePromptBuildResult | void> | BeforePromptBuildResult | void;
+  agent_end: (event: AgentEndEvent, ctx: AgentContext) => Promise<void> | void;
+  session_end: (event: SessionEndEvent, ctx: SessionContext) => Promise<void> | void;
+};
+
+// Plugin runtime type — minimal shape for subagent access.
+type PluginRuntime = {
+  subagent: SubagentApi;
+  [key: string]: unknown;
 };
 
 type PluginApi = {
@@ -105,6 +156,7 @@ type PluginApi = {
   rootDir?: string;
   config: Record<string, unknown>;
   pluginConfig?: Record<string, unknown>;
+  runtime: PluginRuntime;
   logger: Logger;
   /** Typed hook registration — hooks are dispatched by the plugin hook runner. */
   on: <K extends keyof HookHandlerMap>(
@@ -155,6 +207,8 @@ export type PluginInstance = {
   traceStore: TraceStore;
   /** The candidate store — manage crystallization candidates. */
   candidateStore: CandidateStore;
+  /** The skill detector — figures out which skill is active. */
+  skillDetector: SkillDetector;
   /** Resolved configuration. */
   config: OptimizerConfig;
 };
@@ -210,6 +264,8 @@ export function createPlugin(context: PluginContext): PluginInstance {
     logger: log,
   });
 
+  const skillDetector = new SkillDetector(context.skillDir, log);
+
   log?.info(`${PREFIX} initialized successfully`);
 
   return {
@@ -219,6 +275,7 @@ export function createPlugin(context: PluginContext): PluginInstance {
     crystallizer,
     traceStore,
     candidateStore,
+    skillDetector,
     config,
   };
 }
@@ -268,91 +325,286 @@ export default {
     });
 
     // ------------------------------------------------------------------
+    // Create the LLM invoker (subagent primary, HTTP fallback).
+    // The subagent API is available from the plugin runtime.
+    // ------------------------------------------------------------------
+
+    const invokeLlm = createLlmInvoker({
+      subagent: api.runtime?.subagent,
+      config: {
+        provider: api.pluginConfig?.["llmProvider"] as string | undefined,
+        model: api.pluginConfig?.["llmModel"] as string | undefined,
+      },
+      logger: log,
+    });
+
+    // ------------------------------------------------------------------
+    // Create the AutoRunner for automatic optimization after agent/session end.
+    // ------------------------------------------------------------------
+
+    const autoRunner = new AutoRunner({
+      compiler: instance.compiler,
+      crystallizer: instance.crystallizer,
+      overlayManager: instance.overlayManager,
+      config: instance.config,
+      invokeLlm,
+      skillDir,
+      logger: log,
+    });
+
+    // ------------------------------------------------------------------
+    // Shared state: last detected skill per session (populated by llm_input,
+    // consumed by all subsequent hooks in the same run).
+    // ------------------------------------------------------------------
+
+    const sessionSkillCache = new Map<string, { skillName: string; skillPath: string }>();
+
+    /**
+     * Detect the active skill for the current run. Uses cached value if
+     * available, otherwise asks the SkillDetector.
+     */
+    async function detectSkill(
+      sessionKey: string | undefined,
+      systemPrompt?: string,
+    ): Promise<{ skillName?: string; skillPath?: string }> {
+      if (sessionKey && sessionSkillCache.has(sessionKey)) {
+        return sessionSkillCache.get(sessionKey)!;
+      }
+
+      const result = await instance.skillDetector.detect(systemPrompt, sessionKey);
+      if (result.skillName && sessionKey) {
+        sessionSkillCache.set(sessionKey, {
+          skillName: result.skillName,
+          skillPath: result.skillPath!,
+        });
+      }
+
+      return { skillName: result.skillName, skillPath: result.skillPath };
+    }
+
+    // ------------------------------------------------------------------
     // Register typed hooks: passive trace collection
     // Uses api.on() which registers into the typed hook runner
     // (registry.typedHooks), not the legacy internal hook system.
     // ------------------------------------------------------------------
 
-    // llm_input — observe every LLM request for trace data.
-    api.on("llm_input", (event) => {
+    // llm_input — observe every LLM request for trace data + detect skill.
+    api.on("llm_input", async (event, ctx) => {
       log.info(`${PREFIX} hook:llm_input fired runId=${event.runId} model=${event.model} provider=${event.provider}`);
-      instance.collector.onLlmInput({
-        runId: event.runId ?? "unknown",
-        sessionId: event.sessionId,
-        model: event.model,
-        provider: event.provider,
-        systemPrompt: event.systemPrompt,
-        messageCount: Array.isArray(event.historyMessages)
-          ? event.historyMessages.length
-          : undefined,
-        estimatedTokens: undefined,
-      }).catch((err: unknown) => {
+
+      // Detect which skill is active from the system prompt.
+      const { skillName, skillPath } = await detectSkill(
+        ctx.sessionKey,
+        event.systemPrompt,
+      );
+
+      if (skillName) {
+        log.debug?.(`${PREFIX} detected active skill: ${skillName}`);
+      }
+
+      try {
+        await instance.collector.onLlmInput({
+          runId: event.runId ?? "unknown",
+          sessionId: event.sessionId,
+          model: event.model,
+          provider: event.provider,
+          systemPrompt: event.systemPrompt,
+          messageCount: Array.isArray(event.historyMessages)
+            ? event.historyMessages.length
+            : undefined,
+          estimatedTokens: undefined,
+          activeSkillName: skillName,
+          activeSkillPath: skillPath,
+        });
+      } catch (err: unknown) {
         log.error(`${PREFIX} hook:llm_input failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      }
     });
 
     // llm_output — observe every LLM response.
-    api.on("llm_output", (event) => {
+    api.on("llm_output", async (event, ctx) => {
       log.info(`${PREFIX} hook:llm_output fired runId=${event.runId} model=${event.model} outputTokens=${event.usage?.output}`);
-      instance.collector.onLlmOutput({
-        runId: event.runId ?? "unknown",
-        sessionId: event.sessionId,
-        model: event.model,
-        provider: event.provider,
-        success: true,
-        outputTokens: event.usage?.output,
-        hasToolUse: undefined,
-        responseSummary: Array.isArray(event.assistantTexts)
-          ? event.assistantTexts.join("\n").slice(0, 500)
-          : undefined,
-      }).catch((err: unknown) => {
+
+      const { skillName, skillPath } = await detectSkill(ctx.sessionKey);
+
+      try {
+        await instance.collector.onLlmOutput({
+          runId: event.runId ?? "unknown",
+          sessionId: event.sessionId,
+          model: event.model,
+          provider: event.provider,
+          success: true,
+          outputTokens: event.usage?.output,
+          hasToolUse: undefined,
+          responseSummary: Array.isArray(event.assistantTexts)
+            ? event.assistantTexts.join("\n").slice(0, 500)
+            : undefined,
+          activeSkillName: skillName,
+          activeSkillPath: skillPath,
+        });
+      } catch (err: unknown) {
         log.error(`${PREFIX} hook:llm_output failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      }
     });
 
     // after_tool_call — observe tool executions.
-    api.on("after_tool_call", (event) => {
+    api.on("after_tool_call", async (event, ctx) => {
       const toolName = event.toolName ?? "unknown";
       const success = !event.error;
       const durationMs = event.durationMs;
       log.info(`${PREFIX} hook:after_tool_call fired tool=${toolName} success=${success} duration=${durationMs ?? "?"}ms`);
 
-      // Record both the call and its result in a single hook invocation.
+      const { skillName, skillPath } = await detectSkill(ctx.sessionKey);
       const runId = event.runId ?? "unknown";
-      instance.collector.onToolCall({
-        runId,
-        toolName,
-        argsSummary: event.params
-          ? JSON.stringify(event.params).slice(0, 200)
-          : undefined,
-      }).catch((err: unknown) => {
-        log.error(`${PREFIX} hook:after_tool_call (call) failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
 
-      instance.collector.onToolResult({
-        runId,
-        toolName,
-        success,
-        resultSummary:
-          typeof event.result === "string"
-            ? event.result.slice(0, 300)
+      try {
+        await instance.collector.onToolCall({
+          runId,
+          toolName,
+          argsSummary: event.params
+            ? JSON.stringify(event.params).slice(0, 200)
             : undefined,
-        durationMs,
-      }).catch((err: unknown) => {
+          activeSkillName: skillName,
+          activeSkillPath: skillPath,
+        });
+      } catch (err: unknown) {
+        log.error(`${PREFIX} hook:after_tool_call (call) failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        await instance.collector.onToolResult({
+          runId,
+          toolName,
+          success,
+          resultSummary:
+            typeof event.result === "string"
+              ? event.result.slice(0, 300)
+              : undefined,
+          durationMs,
+          activeSkillName: skillName,
+          activeSkillPath: skillPath,
+        });
+      } catch (err: unknown) {
         log.error(`${PREFIX} hook:after_tool_call (result) failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      }
     });
 
-    // before_prompt_build — inject compiled overlay into the system prompt.
-    api.on("before_prompt_build", async (_event) => {
-      // This hook is a placeholder for overlay injection. In a full
-      // implementation, we would read the overlay for the active skill
-      // and return prependSystemContext / appendSystemContext.
-      // For now, log that the hook fired so we can verify registration.
+    // before_prompt_build — inject compiled overlay + notify pending candidates.
+    api.on("before_prompt_build", async (_event, ctx) => {
       log.info(`${PREFIX} hook:before_prompt_build fired`);
+
+      const appendParts: string[] = [];
+
+      // Part 1: Overlay injection (only when a skill is active).
+      const { skillName, skillPath } = await detectSkill(ctx.sessionKey);
+
+      if (skillName && skillPath) {
+        const skillDir = path.dirname(skillPath);
+        try {
+          let skillContent: string | undefined;
+          try {
+            skillContent = await fsp.readFile(skillPath, "utf8");
+          } catch {
+            log.debug?.(`${PREFIX} SKILL.md not readable at ${skillPath}, skipping overlay`);
+          }
+
+          if (skillContent) {
+            const readResult = await instance.overlayManager.read(skillDir, skillContent);
+
+            if (readResult.status === "found") {
+              const formatted = instance.overlayManager.formatForPrompt(readResult.overlay);
+              if (formatted) {
+                log.info(`${PREFIX} injecting overlay for skill "${skillName}" (${formatted.length} chars)`);
+                appendParts.push(
+                  `<!-- skill-self-optimizer: compiled overlay for "${skillName}" -->`,
+                  formatted,
+                  "<!-- /skill-self-optimizer -->",
+                );
+              }
+            } else if (readResult.status === "stale") {
+              log.info(`${PREFIX} overlay for "${skillName}" is stale: ${readResult.reason}`);
+              const formatted = instance.overlayManager.formatForPrompt(readResult.overlay);
+              if (formatted) {
+                appendParts.push(
+                  `<!-- skill-self-optimizer: compiled overlay for "${skillName}" (stale) -->`,
+                  formatted,
+                  "<!-- /skill-self-optimizer -->",
+                );
+              }
+            } else {
+              log.debug?.(`${PREFIX} no overlay for skill "${skillName}" (status=${readResult.status})`);
+            }
+          }
+        } catch (err: unknown) {
+          log.error(`${PREFIX} overlay injection failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // Part 2: Pending candidate notification (suggest mode).
+      // When crystallization has discovered new skill candidates, inject a
+      // brief note into the prompt so the agent can inform the user.
+      if (instance.config.crystallize.confirmationMode === "suggest") {
+        try {
+          const pending = await instance.candidateStore.list("pending");
+          if (pending.length > 0) {
+            const candidateLines = pending.slice(0, 3).map(
+              (c) => `  - "${c.proposedName}" (confidence: ${c.confidence.toFixed(2)}) — ${c.proposedDescription}`,
+            );
+            const remaining = pending.length > 3 ? `\n  ... and ${pending.length - 3} more` : "";
+            appendParts.push(
+              "<!-- skill-self-optimizer: pending skill candidates -->",
+              "[Skill Self-Optimizer] I've identified recurring interaction patterns that could become new skills:",
+              ...candidateLines,
+              remaining,
+              `To accept a candidate, the user can run: /optimizer or \`openclaw optimizer candidates\``,
+              "Please briefly mention these discoveries to the user when relevant.",
+              "<!-- /skill-self-optimizer:candidates -->",
+            );
+            log.info(`${PREFIX} injected ${pending.length} pending candidate notifications`);
+          }
+        } catch (err: unknown) {
+          log.error(`${PREFIX} candidate notification failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (appendParts.length > 0) {
+        return {
+          appendSystemContext: "\n" + appendParts.join("\n"),
+        } satisfies BeforePromptBuildResult;
+      }
     });
 
-    log.info(`${PREFIX} registered 4 hooks (llm_input, llm_output, after_tool_call, before_prompt_build)`);
+    // agent_end — trigger automatic optimization after agent completes.
+    api.on("agent_end", (event, ctx) => {
+      log.info(`${PREFIX} hook:agent_end fired success=${event.success} durationMs=${event.durationMs ?? "?"}`);
+
+      // Clear cached skill detection for this session since the agent run ended.
+      if (ctx.sessionKey) {
+        sessionSkillCache.delete(ctx.sessionKey);
+      }
+
+      // Schedule automatic optimization (debounced).
+      if (instance.config.compile.autoCompile || instance.config.crystallize.enabled) {
+        autoRunner.onAgentEnd();
+      }
+    });
+
+    // session_end — trigger automatic optimization after session closes.
+    api.on("session_end", (event, ctx) => {
+      log.info(`${PREFIX} hook:session_end fired sessionId=${event.sessionId} messageCount=${event.messageCount} reason=${event.reason ?? "?"}`);
+
+      // Clean up skill cache for this session.
+      if (ctx.sessionKey) {
+        sessionSkillCache.delete(ctx.sessionKey);
+      }
+
+      // Session end is a stronger trigger for optimization.
+      if (instance.config.compile.autoCompile || instance.config.crystallize.enabled) {
+        autoRunner.onSessionEnd();
+      }
+    });
+
+    log.info(`${PREFIX} registered 6 hooks (llm_input, llm_output, after_tool_call, before_prompt_build, agent_end, session_end)`);
 
     // ------------------------------------------------------------------
     // Register /optimizer chat command
@@ -486,16 +738,24 @@ export default {
           console.log(JSON.stringify(result, null, 2));
         }
       });
+
+      // openclaw optimizer run — force an immediate optimization run.
+      cmd.command("run").description("Force an immediate optimization run (compile + crystallize)").action(async () => {
+        log.info(`${PREFIX} cli:optimizer run`);
+        console.log("Running optimization...");
+        const result = await autoRunner.runNow();
+        console.log(JSON.stringify(result, null, 2));
+      });
     }, {
       commands: ["optimizer"],
       descriptors: [{
         name: "optimizer",
-        description: "Skill Self-Optimizer commands (status, candidates, accept, reject, history)",
+        description: "Skill Self-Optimizer commands (status, candidates, accept, reject, history, run)",
         hasSubcommands: true,
       }],
     });
 
-    log.info(`${PREFIX} registered CLI subcommands (optimizer status|candidates|accept|reject|history)`);
+    log.info(`${PREFIX} registered CLI subcommands (optimizer status|candidates|accept|reject|history|run)`);
     log.info(`${PREFIX} registration complete`);
   },
 };

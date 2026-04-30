@@ -104,7 +104,9 @@
       "llm_input",
       "llm_output",
       "after_tool_call",
-      "before_prompt_build"
+      "before_prompt_build",
+      "agent_end",
+      "session_end"
     ],
     "commands": [
       "optimizer"
